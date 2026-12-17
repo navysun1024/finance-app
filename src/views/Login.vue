@@ -17,14 +17,6 @@ const handleLogin = async () => {
   }
   
   const trimmedUsername = username.value.trim()
-  if (trimmedUsername.length < 3) {
-    errorMessage.value = '用户名至少3个字符'
-    return
-  }
-  if (password.value.length < 8) {
-    errorMessage.value = '密码至少8个字符'
-    return
-  }
   
   isLoading.value = true
   errorMessage.value = ''

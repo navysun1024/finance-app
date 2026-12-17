@@ -477,8 +477,14 @@ const SALT_ROUNDS = 10
 const hashPassword = async (password) => {
   return bcrypt.hash(password, SALT_ROUNDS)
 }
+// 旧版本（bcrypt 迁移前）使用 sha256 十六进制哈希存储密码
+const isBcryptHash = (hash) => typeof hash === 'string' && /^\$2[aby]\$\d{2}\$/.test(hash)
+const sha256Hex = (password) => crypto.createHash('sha256').update(password).digest('hex')
 const verifyPassword = async (password, hash) => {
-  return bcrypt.compare(password, hash)
+  if (isBcryptHash(hash)) return bcrypt.compare(password, hash)
+  const computed = Buffer.from(sha256Hex(password))
+  const stored = Buffer.from(typeof hash === 'string' ? hash : '')
+  return computed.length === stored.length && crypto.timingSafeEqual(computed, stored)
 }
 
 // 会话管理（持久化到数据库，服务重启后仍然有效）
@@ -705,12 +711,14 @@ app.post('/auth/login', async (req, res) => {
     return res.status(429).json({ error: `请求过于频繁，请 ${rateLimit.retryAfter} 分钟后重试` })
   }
   
-  // 输入验证
-  const usernameError = validateUsername(username)
-  if (usernameError) return res.status(400).json({ error: usernameError })
-  
-  const passwordError = validatePassword(password)
-  if (passwordError) return res.status(400).json({ error: passwordError })
+  // 输入验证：登录只要求非空，避免旧版本注册的短密码/特殊用户名字段被新规则拦截
+  if (!username || typeof username !== 'string' || !username.trim()) {
+    return res.status(400).json({ error: '用户名不能为空' })
+  }
+  if (!password || typeof password !== 'string') {
+    return res.status(400).json({ error: '密码不能为空' })
+  }
+  if (password.length > 128) return res.status(400).json({ error: '密码最多128个字符' })
   
   const trimmedUsername = username.trim()
   
@@ -732,6 +740,17 @@ app.post('/auth/login', async (req, res) => {
       }
       
       const token = await createSession(user.id, user.username)
+      
+      // 旧版 sha256 哈希登录成功后自动升级为 bcrypt（sha256 不可逆，只能拿到明文时迁移）
+      if (!isBcryptHash(user.password)) {
+        try {
+          const upgradedHash = await hashPassword(password)
+          await dbRunAsync('UPDATE users SET password = ? WHERE id = ?', [upgradedHash, user.id])
+          log(`密码哈希已升级为 bcrypt - 用户: ${trimmedUsername}`)
+        } catch (upgradeErr) {
+          log(`密码哈希升级失败 - 用户: ${trimmedUsername}, 错误: ${upgradeErr.message}`, 'WARN')
+        }
+      }
       
       log(`登录成功 - 用户: ${trimmedUsername}`)
       res.json({ success: true, token, username: user.username })
