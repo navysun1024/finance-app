@@ -2,7 +2,7 @@
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { Plus, Search, ArrowUp, ArrowDown, ChevronsUpDown, RefreshCw, Eye, EyeOff, Scale, X, TrendingUp, TrendingDown, ExternalLink } from 'lucide-vue-next'
 import ProductModal from '@/components/ProductModal.vue'
-import { useFinance } from '@/composables/useFinance'
+import { useFinance, getDividendEffectiveDate, normalizeAccNav } from '@/composables/useFinance'
 import { useCompare } from '@/composables/useCompare'
 import { useRouter, useRoute } from 'vue-router'
 import type { ProductType, ProductStatus, Product } from '@/types'
@@ -21,7 +21,7 @@ const props = defineProps<{
   type?: ProductType
 }>()
 
-const { products, addProduct, updateProduct, calculatePosition, getNavHistoryByProductId, getProductDividendsByProduct, getTransactionsByProductId, PRODUCT_TYPE_OPTIONS, transactions, equitySettings, fixedIncomeSettings, termDepositSettings, saveDisplaySettings, refresh } = useFinance()
+const { products, addProduct, updateProduct, calculatePosition, getNavHistoryByProductId, getProductDividendsByProduct, getTransactionsByProductId, PRODUCT_TYPE_OPTIONS, transactions, equitySettings, fixedIncomeSettings, termDepositSettings, saveDisplaySettings, refresh, dailyReturnMap, calcDailyProfit } = useFinance()
 
 const { toggleCompare, isInCompare, compareType, compareIds, switchType, clearCompare } = useCompare()
 
@@ -122,7 +122,7 @@ function getAllNavSeries(productId: string): NavPoint[] {
     .map(n => ({
       date: getDateOnly(n.date),
       nav: n.nav,
-      accNav: n.accNav && n.accNav > 0 ? n.accNav : n.nav  // 无累计净值兜底用 nav
+      accNav: normalizeAccNav(n.nav, n.accNav)  // 无累计净值兜底用 nav，并统一量纲
     }))
     .sort((a, b) => a.date - b.date)
 }
@@ -131,7 +131,7 @@ function getProductNavSeries(productId: string, bounds: { start: number; end: nu
   return getAllNavSeries(productId).filter(p => !bounds || (p.date >= bounds.start && p.date <= bounds.end))
 }
 
-function calcRangeReturn(allNavSeries: NavPoint[], cutoff: number | null, productDividends: { registerDate: number; perShare: number }[]): RangeReturn {
+function calcRangeReturn(allNavSeries: NavPoint[], cutoff: number | null, productDividends: { registerDate: number; exDate?: number | null; perShare: number }[]): RangeReturn {
   const empty: RangeReturn = { totalReturn: null, annualReturn: null }
   if (allNavSeries.length < 2) return empty
   const endNav = allNavSeries[allNavSeries.length - 1]
@@ -153,10 +153,11 @@ function calcRangeReturn(allNavSeries: NavPoint[], cutoff: number | null, produc
   const startVal = startNav.nav
   const endVal = endNav.nav
   if (startVal <= 0 || days < 1) return empty
-  // 累加区间内分红（登记日在 [startDate, endNav.date] 之间）
+  // 累加区间内分红（除息日净值已扣除分红，按除息日计入区间）
   let dividendsInRange = 0
   for (const d of productDividends) {
-    if (d.registerDate >= startDate && d.registerDate <= endNav.date) {
+    const effectiveDate = getDividendEffectiveDate(d)
+    if (effectiveDate > startDate && effectiveDate <= endNav.date) {
       dividendsInRange += d.perShare
     }
   }
@@ -180,7 +181,7 @@ const compareData = computed<CompareItem[]>(() => {
     const color = getCompareProductColor(id)
     const allNavSeries = getAllNavSeries(id)
     const navSeries = getProductNavSeries(id, compareDateBounds.value)
-    const dividends = getProductDividendsByProduct(id).map(d => ({ registerDate: d.registerDate, perShare: d.perShare }))
+    const dividends = getProductDividendsByProduct(id).map(d => ({ registerDate: d.registerDate, exDate: d.exDate, perShare: d.perShare }))
     return {
       product,
       color,
@@ -672,44 +673,6 @@ const handleBatchUpdateNav = async () => {
   }
 }
 
-// ==================== 当日收益率（从 nav_history 计算）====================
-const dailyReturnMap = computed(() => {
-  const map = new Map<string, { dailyReturn: number | null; date: string }>()
-
-  // 只在权益和固收页用到
-  if (props.type !== 'equity' && props.type !== 'fixed_income') return map
-
-  for (const product of products.value) {
-    const normalizedType = product.type
-    if (normalizedType !== 'equity' && normalizedType !== 'fixed_income') continue
-    if (!product.code) continue
-
-    const navList = getNavHistoryByProductId(product.id)
-      .sort((a, b) => b.date - a.date) // 按日期降序
-
-    if (navList.length < 2) {
-      if (navList.length === 1) {
-        const d = new Date(navList[0].date)
-        const dateStr = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-        map.set(product.code, { dailyReturn: null, date: dateStr })
-      }
-      continue
-    }
-
-    const latest = navList[0]
-    const prev = navList[1]
-    const dailyReturn = prev.nav > 0
-      ? Math.round(((latest.nav - prev.nav) / prev.nav) * 10000) / 100
-      : null
-
-    const d = new Date(latest.date)
-    const dateStr = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-    map.set(product.code, { dailyReturn, date: dateStr })
-  }
-
-  return map
-})
-
 // 当天有净值更新的产品 ID 集合
 // 通过交易 ID 前缀（Date.now().toString(36)）判断交易创建时间
 const todayNavUpdateSet = computed(() => {
@@ -768,29 +731,11 @@ const getDailyReturn = (code: string | undefined): { dailyReturn: number | null;
   return dailyReturnMap.value.get(code)
 }
 
-// 当日收益金额 = 持仓市值 × 当日收益率
+// 当日收益金额 = 持仓市值 × 当日收益率（与 useFinance 统一口径，除息日已加回分红）
 const getDailyProfit = (product: Product): number | null => {
   const pos = getPosition(product.id) as any
   if (!pos || !pos.marketValue) return null
-  
-  // 定存产品：当日收益 = 本金 × 年利率 / 365（到期后不再计算）
-  if (product.type === 'term_deposit') {
-    // 判断是否到期
-    if (product.maturityDate) {
-      const maturityTime = new Date(product.maturityDate).getTime()
-      if (Date.now() > maturityTime) {
-        return 0 // 到期后当日收益为0
-      }
-    }
-    const annualRate = (product.interestRate || 0) / 100
-    // 本金：有交易记录用累计成本，否则用起存金额
-    const principal = pos.totalInvestment || product.minAmount || 0
-    return principal * annualRate / 365
-  }
-  
-  const daily = getDailyReturn(product.code)
-  if (!daily || daily.dailyReturn === null) return null
-  return pos.marketValue * daily.dailyReturn / 100
+  return calcDailyProfit(product, pos.marketValue, pos.totalInvestment || product.minAmount || 0)
 }
 
 interface FixedIncomeAnnualRate {
@@ -839,7 +784,8 @@ const fixedIncomeAnnualRateMap = computed(() => {
           // 用单位净值 + 区间内分红计算收益率
           let dividendsInRange = 0
           for (const d of dividends) {
-            if (d.registerDate >= navBefore.date && d.registerDate <= latest.date) {
+            const effectiveDate = getDividendEffectiveDate(d)
+            if (effectiveDate > navBefore.date && effectiveDate <= latest.date) {
               dividendsInRange += d.perShare
             }
           }
@@ -1064,7 +1010,8 @@ const summaryStats = computed(() => {
   const sellTxs = typeTransactions.filter(t => t.type === 'sell').map(t => ({
     date: t.date, amount: t.amount - (t.fee || 0)
   }))
-  const dividendTxs = typeTransactions.filter(t => t.type === 'dividend').map(t => ({
+  const nowTs = Date.now()
+  const dividendTxs = typeTransactions.filter(t => t.type === 'dividend' && t.date <= nowTs).map(t => ({
     date: t.date, amount: t.amount
   }))
   let portfolioAnnualRate = calculateXIRR(buyTxs, sellTxs, dividendTxs, totalMarketValue) * 100

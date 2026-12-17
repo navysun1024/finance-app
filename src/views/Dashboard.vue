@@ -14,7 +14,7 @@ echarts.use([BarChart, GridComponent, TooltipComponent, LegendComponent, CanvasR
 
 const refreshRef = ref<InstanceType<typeof PullRefresh> | null>(null)
 
-const { portfolioSummary, getProfitHistory, getMarketValueHistory, transactions, refresh, dashboardSettings, equitySettings, fixedIncomeSettings, saveDisplaySettings, getNavHistoryByProductId } = useFinance()
+const { portfolioSummary, getProfitHistory, getMarketValueHistory, transactions, refresh, dashboardSettings, equitySettings, fixedIncomeSettings, saveDisplaySettings, calcDailyProfit } = useFinance()
 
 const typeChartRefs = ref<Record<string, HTMLDivElement>>({})
 const mvChartRefs = ref<Record<string, HTMLDivElement>>({})
@@ -51,45 +51,10 @@ const positionsByType = computed(() => {
 const chartGroups = computed(() => positionsByType.value.filter(g => g.type !== 'term_deposit'))
 
 // 按产品类型分组的统计汇总
-// 每个产品代码的当日涨跌幅（与 Products.vue 口径一致）
-const dailyReturnMap = computed(() => {
-  const map = new Map<string, { dailyReturn: number | null }>()
-  const positions = portfolioSummary.value.positions
-  for (const pos of positions) {
-    const product = pos.product
-    if (!product.code) continue
-    const navList = getNavHistoryByProductId(product.id)
-      .sort((a, b) => b.date - a.date)
-    if (navList.length < 2) continue
-    const latest = navList[0]
-    const prev = navList[1]
-    const dailyReturn = prev.nav > 0
-      ? Math.round(((latest.nav - prev.nav) / prev.nav) * 10000) / 100
-      : null
-    map.set(product.code, { dailyReturn })
-  }
-  return map
-})
-
-// 单只持仓的当日收益（与 Products.vue getDailyProfit 口径一致）
+// 单只持仓的当日收益（与 Products 页统一口径，除息日已加回分红）
 const calcDailyProfitForPosition = (pos: typeof portfolioSummary.value.positions[number]): number => {
-  const product = pos.product
   if (!pos.marketValue) return 0
-
-  // 定存：当日收益 = 本金 × 年利率 / 365（到期后0）
-  if (product.type === 'term_deposit') {
-    if (product.maturityDate) {
-      const maturityTime = new Date(product.maturityDate).getTime()
-      if (Date.now() > maturityTime) return 0
-    }
-    const annualRate = (product.interestRate || 0) / 100
-    const principal = pos.totalInvestment || product.minAmount || 0
-    return principal * annualRate / 365
-  }
-
-  const daily = dailyReturnMap.value.get(product.code || '')
-  if (!daily || daily.dailyReturn === null) return 0
-  return pos.marketValue * daily.dailyReturn / 100
+  return calcDailyProfit(pos.product, pos.marketValue, pos.totalInvestment || pos.product.minAmount || 0) || 0
 }
 
 const summaryByType = computed(() => {
@@ -111,7 +76,8 @@ const summaryByType = computed(() => {
     const sellTxs = typeTransactions.filter(t => t.type === 'sell').map(t => ({
       date: t.date, amount: t.amount - (t.fee || 0)
     }))
-    const dividendTxs = typeTransactions.filter(t => t.type === 'dividend').map(t => ({
+    const nowTs = Date.now()
+    const dividendTxs = typeTransactions.filter(t => t.type === 'dividend' && t.date <= nowTs).map(t => ({
       date: t.date, amount: t.amount
     }))
     const annualRate = calculateXIRR(buyTxs, sellTxs, dividendTxs, totalAssets) * 100

@@ -344,6 +344,73 @@ db.get('SELECT value FROM app_meta WHERE key = ?', ['product_dividends_migration
   )
 })
 
+// ==================== 数据迁移：自动分红交易日期由派息日改为除息日 ====================
+// 旧逻辑把分红交易日期记为派息日：除息日净值已扣除分红但收益未计入 → 出现假亏损；
+// 且公告发布后立即写入，导致尚未除息的分红被提前计入收益。
+// 迁移后：交易日期 = 除息日（无除息日回退派息日）；尚未除息的分红交易删除，待除息后由自动同步重建。
+db.get('SELECT value FROM app_meta WHERE key = ?', ['dividend_tx_date_exdate_v1'], (err, row) => {
+  if (row) return
+  db.all(
+    `SELECT t.id, t.date, t.price, p.code FROM transactions t
+     JOIN products p ON p.id = t.productId
+     WHERE t.type = 'dividend' AND t.amount > 0`,
+    [],
+    (err1, txs) => {
+      const finish = () => {
+        db.run('INSERT OR REPLACE INTO app_meta (key, value, updatedAt) VALUES (?, ?, ?)',
+          ['dividend_tx_date_exdate_v1', '1', Date.now()])
+      }
+      if (err1) { log(`[迁移] 读取分红交易失败: ${err1.message}`, 'ERROR'); return }
+      if (!txs || txs.length === 0) { finish(); return }
+
+      db.all(
+        `SELECT code, registerDate, exDate, payDate, perShare FROM product_dividends
+         WHERE dividendType = 'cash' AND payDate IS NOT NULL`,
+        [],
+        (err2, pds) => {
+          if (err2) { log(`[迁移] 读取分红公告失败: ${err2.message}`, 'ERROR'); return }
+          const pdByCode = new Map()
+          for (const pd of pds || []) {
+            if (!pdByCode.has(pd.code)) pdByCode.set(pd.code, [])
+            pdByCode.get(pd.code).push(pd)
+          }
+          const now = Date.now()
+          let updated = 0
+          let removed = 0
+          let pending = 0
+          const report = () => {
+            log(`[迁移] 自动分红交易日期统一为除息日：更新 ${updated} 条，删除未除息的提前记录 ${removed} 条`)
+            finish()
+          }
+          const done = () => {
+            pending--
+            if (pending === 0) report()
+          }
+          for (const tx of txs) {
+            const list = pdByCode.get(tx.code) || []
+            // 仅处理能匹配上自动同步记录的交易（派息日 + 每份分红一致），手动录入的分红保持原样
+            const pd = list.find(d =>
+              Math.abs((d.payDate || 0) - tx.date) < 86400000 &&
+              Math.abs((d.perShare || 0) - (tx.price || 0)) < 0.0005
+            )
+            if (!pd) continue
+            const effectiveTs = getDateOnlyTimestamp(pd.exDate || pd.payDate)
+            if (effectiveTs > now) {
+              // 尚未除息：删除提前写入的分红交易，除息后由 autoSyncDividends 重新写入
+              pending++
+              db.run('DELETE FROM transactions WHERE id = ?', [tx.id], () => { removed++; done() })
+            } else if (getDateOnlyTimestamp(tx.date) !== effectiveTs) {
+              pending++
+              db.run('UPDATE transactions SET date = ? WHERE id = ?', [effectiveTs, tx.id], () => { updated++; done() })
+            }
+          }
+          if (pending === 0) report()
+        }
+      )
+    }
+  )
+})
+
 const app = express()
 // CORS：仅允许同源请求、本机开发地址与显式配置的来源
 const EXTRA_CORS_ORIGINS = (process.env.CORS_ORIGINS || '')
@@ -2327,6 +2394,11 @@ async function autoSyncDividends(productId, userId, productCode, productName) {
     // 跳过 perShare 为 0 或无效
     if (!div.perShare || div.perShare <= 0 || !div.dividendDate) { skipped++; continue }
 
+    // 收益确认日 = 除息日（当天净值扣除分红，收益需同步计入），无除息日回退派息日
+    const effectiveDateTs = getDateOnlyTimestamp(div.exDate || div.dividendDate)
+    // 尚未除息的分红不计入收益，等除息日后再写入，避免提前确认未来分红
+    if (effectiveDateTs > Date.now()) { skipped++; continue }
+
     // 份额基准日 = 权益登记日 (div.date)，兜底用除息日
     const shareRefDate = div.date || div.exDate || div.dividendDate
     const sharesHeld = await getShareBalanceByDate(productId, userId, shareRefDate)
@@ -2337,21 +2409,22 @@ async function autoSyncDividends(productId, userId, productCode, productName) {
     const dividendAmount = Math.round(sharesHeld * div.perShare * 100) / 100
     if (dividendAmount <= 0) { skipped++; continue }
 
-    // 去重（基于 product_dividends.registerDate，不再塞 amount=0 的历史分红）
-    if (await dividendTxExists(productId, div.dividendDate, dividendAmount)) {
+    // 去重：兼容历史按派息日写入的记录与现行按除息日写入的记录
+    if (await dividendTxExists(productId, effectiveDateTs, dividendAmount) ||
+        await dividendTxExists(productId, getDateOnlyTimestamp(div.dividendDate), dividendAmount)) {
       skipped++
       continue
     }
 
-    // 写入 transactions
+    // 写入 transactions（date 记为除息日，与净值除息口径一致；派息日写入备注便于对账）
     const txId = generateId()
-    const payDateMidnight = getDateOnlyTimestamp(div.dividendDate)
-    const note = `自动分红同步 (${productName}) 每10份派${div.per10Shares.toFixed(4)}元 × ${sharesHeld.toFixed(2)}份`
+    const payDateStr = new Date(getDateOnlyTimestamp(div.dividendDate)).toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' })
+    const note = `自动分红同步 (${productName}) 每10份派${div.per10Shares.toFixed(4)}元 × ${sharesHeld.toFixed(2)}份（派息日 ${payDateStr}）`
 
     try {
       await dbRunAsync(
         'INSERT INTO transactions (id, userId, productId, type, date, amount, price, shares, fee, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        [txId, userId, productId, 'dividend', payDateMidnight, dividendAmount, div.perShare, 0, 0, note]
+        [txId, userId, productId, 'dividend', effectiveDateTs, dividendAmount, div.perShare, 0, 0, note]
       )
       addedTx++
     } catch (txErr) {

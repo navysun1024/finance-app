@@ -3,7 +3,7 @@ import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { ArrowLeft, Plus, Edit, Trash2, TrendingUp, TrendingDown, RefreshCw, Calendar, History, ExternalLink } from 'lucide-vue-next'
 import ProductModal from '@/components/ProductModal.vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useFinance, initFinance } from '@/composables/useFinance'
+import { useFinance, initFinance, normalizeAccNav } from '@/composables/useFinance'
 import { useProductNavFetch } from '@/composables/useProductNavFetch'
 import { formatCurrency, formatNumber1, formatPercent, formatDate } from '@/utils/format'
 import { fetchMultipleIndexHistory } from '@/utils/indexApi'
@@ -56,8 +56,13 @@ const {
 const position = computed(() => getPositionById(productId.value))
 const transactions = computed(() => getTransactionsByProductId(productId.value))
 
-// 净值历史（独立新表 nav_history）
-const productNavHistory = computed(() => getNavHistoryByProductId(productId.value))
+// 净值历史（独立新表 nav_history），累计净值统一到单位净值量纲
+const productNavHistory = computed(() =>
+  getNavHistoryByProductId(productId.value).map(n => ({
+    ...n,
+    accNav: normalizeAccNav(n.nav, n.accNav)
+  }))
+)
 
 // 分红历史（基金公告，独立新表 product_dividends）
 const productDividendList = computed(() => getProductDividendsByProduct(productId.value))
@@ -493,7 +498,7 @@ const allNavTransactions = computed(() =>
       date: formatDate(n.date),
       timestamp: n.date,
       nav: n.nav,
-      accNav: n.accNav && n.accNav > 0 ? n.accNav : n.nav  // 无累计净值时兜底用 nav
+      accNav: normalizeAccNav(n.nav, n.accNav)  // 无累计净值时兜底用 nav，并统一量纲
     }))
     .sort((a, b) => a.date.localeCompare(b.date))
 )

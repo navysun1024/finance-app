@@ -3,6 +3,24 @@ import type { Product, Transaction, Position, PortfolioSummary, ProductType, Tra
 import { getProducts, saveProducts, getTransactions, generateId, addTransactionToServer, updateTransactionOnServer, deleteTransactionFromServer, getNavHistory, getProductDividends, deleteNavHistoryRecord, deleteProductDividendRecord } from '@/utils/storage';
 import { calculateXIRR } from '@/utils/xirr';
 import { getDateStr } from '@/utils/format';
+/** 分红对净值的生效日：优先除息日（净值当天除息下跌），缺失时回退登记日 */
+export function getDividendEffectiveDate(d: { exDate?: number | null; registerDate: number }): number {
+  return d.exDate || d.registerDate
+}
+
+/**
+ * 累计净值归一到单位净值量纲。
+ * 部分 ETF 单位净值按 100 元面值发布（如 511010：nav≈142.082），累计净值却按 1 元面值发布（accNav≈1.475），
+ * 二者相差 100 倍，直接展示/比较会失真，这里统一换算到单位净值量纲。
+ */
+export function normalizeAccNav(nav: number, accNav?: number | null): number {
+  if (!accNav || accNav <= 0) return nav
+  if (nav > 0 && nav / accNav > 10) {
+    return parseFloat((accNav * 100).toFixed(4))
+  }
+  return accNav
+}
+
 export const PRODUCT_TYPE_OPTIONS: {
  value: ProductType;
  label: string;
@@ -444,13 +462,15 @@ export function useFinance() {
  remainingShares = cumulativeShares;
  let realizedProfit = 0;
  let totalDividend = 0;
+ const nowTs = Date.now();
  for (const t of productTransactions) {
  if (t.type === 'sell') {
  remainingShares -= t.shares;
  // 卖出的 amount 为份额×净值，未扣手续费，已实现盈亏需减去卖出费用
  realizedProfit += t.amount - (t.fee || 0) - t.shares * avgCost;
  } else if (t.type === 'dividend') {
- totalDividend += t.amount;
+ // 分红交易日期为除息日，除息日未到的分红尚未生效，不计入当前收益
+ if (t.date <= nowTs) totalDividend += t.amount;
  }
  }
  // 处理因卖出份额精度截断产生的极小残留份额（< 0.01），视为完全清仓
@@ -552,7 +572,7 @@ export function useFinance() {
  const xirrRate = calculateXIRR(
  buyTransactions.map(t => ({ date: t.date, amount: t.amount, fee: t.fee })),
  sellTransactions.map(t => ({ date: t.date, amount: t.amount - (t.fee || 0) })),
- dividendTransactions.map(t => ({ date: t.date, amount: t.amount })),
+ dividendTransactions.filter(t => t.date <= nowTs).map(t => ({ date: t.date, amount: t.amount })),
  marketValue
  );
  const annualRate = xirrRate * 100;
@@ -591,7 +611,8 @@ export function useFinance() {
  date: t.date,
  amount: t.amount - (t.fee || 0)
  }));
- const dividendTransactions = transactions.value.filter(t => t.type === 'dividend').map(t => ({
+ const nowTs = Date.now();
+ const dividendTransactions = transactions.value.filter(t => t.type === 'dividend' && t.date <= nowTs).map(t => ({
  date: t.date,
  amount: t.amount
  }));
@@ -913,7 +934,8 @@ const dailyReturnMap = computed(() => {
     // 除息日净值会因分红下跌：把相邻净值区间内的每份分红加回，避免显示成假亏损
     let dividendPerShare = 0
     for (const d of getProductDividendsByProduct(product.id)) {
-      if (d.registerDate > prev.date && d.registerDate <= latest.date) {
+      const effectiveDate = getDividendEffectiveDate(d)
+      if (effectiveDate > prev.date && effectiveDate <= latest.date) {
         dividendPerShare += d.perShare
       }
     }
