@@ -3,8 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      args:
-        BUILDKIT_INLINE_CACHE: '1'
+      # 镜像层与 apk/npm 缓存由 BuildKit cache mount 复用（见 Dockerfile）
     container_name: asset-track
     restart: unless-stopped
     ports:
@@ -42,8 +41,11 @@ services:
       - finance-net
 
 volumes:
+  # 固定卷名，避免 compose 项目名（与目录名相关）变化时生成 1921680194_xxx 之类的新空卷
   finance-data:
+    name: finance-data
   finance-logs:
+    name: finance-logs
 
 networks:
   finance-net:

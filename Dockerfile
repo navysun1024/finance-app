@@ -3,21 +3,22 @@
 ARG ALPINE_MIRROR=mirrors.ustc.edu.cn
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 
+# 基础镜像固定 digest（多架构 manifest list），避免 tag 更新导致构建缓存全量失效
+# 更新时可用：docker buildx imagetools inspect node:22-alpine 查看新 digest
+ARG NODE_IMAGE=node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
+
 # ── 阶段 1: 前端构建层 ──
-FROM node:22-alpine AS builder
-ARG ALPINE_MIRROR
+FROM ${NODE_IMAGE} AS builder
 ARG NPM_REGISTRY
 WORKDIR /build
 
-# 替换 Alpine 镜像源，安装编译工具（sqlite3 在 musl 上需从源码编译）
-RUN sed -i "s/dl-cdn.alpinelinux.org/${ALPINE_MIRROR}/g" /etc/apk/repositories \
-    && apk add --no-cache python3 make g++
-
 # 配置 npm 镜像 + 构建环境变量
-# sqlite3 的 prebuild-install 不走 npm registry，需要单独指定二进制镜像
-# node-gyp 下载 Node.js headers 也走独立路径（unofficial-builds.nodejs.org）
+# sqlite3@6 提供 Alpine(musl) 的 N-API 预编译二进制，npmmirror 已同步；
+# 显式指定 libc=musl 直接命中 linuxmusl 包，无需 python3/make/g++ 源码编译
+# （若预编译包下载失败会回退 node-gyp，需自行补装编译工具）
 ENV npm_config_registry=${NPM_REGISTRY} \
     npm_config_sqlite3_binary_host_mirror=https://npmmirror.com/mirrors/sqlite3 \
+    npm_config_libc=musl \
     npm_config_disturl=https://npmmirror.com/mirrors/node \
     PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true \
     NODE_OPTIONS="--max-old-space-size=2048"
@@ -31,15 +32,14 @@ RUN --mount=type=cache,id=npm,sharing=locked,target=/root/.npm \
 # 拷贝业务源码（--link 使源码变更不影响上层缓存层）
 COPY --link . .
 
-# 分步构建：低内存机器合并执行 vue-tsc && vite build 容易 SIGSEGV
-RUN node --max-old-space-size=1536 ./node_modules/vue-tsc/bin/vue-tsc.js --noEmit
+# 仅执行前端打包；类型检查（vue-tsc）放在本地/CI，减少 NAS 构建耗时
 RUN node --max-old-space-size=2560 ./node_modules/vite/bin/vite.js build
 
 # 清理开发依赖，大幅减少镜像体积
 RUN npm prune --production
 
 # ── 阶段 2: 生产运行层 ──
-FROM node:22-alpine
+FROM ${NODE_IMAGE}
 ARG ALPINE_MIRROR
 ARG NPM_REGISTRY
 WORKDIR /app
@@ -51,8 +51,11 @@ LABEL org.opencontainers.image.title="personal-finance-app" \
       org.opencontainers.image.source="https://github.com/haijun/finance-app"
 
 # 生产层换源 + 一次性安装运行时依赖
-RUN sed -i "s/dl-cdn.alpinelinux.org/${ALPINE_MIRROR}/g" /etc/apk/repositories \
-    && apk add --no-cache \
+# 通过 BuildKit cache mount 保留 apk 包缓存，缓存失效时不必重新下载 chromium 等大包
+RUN --mount=type=cache,target=/var/cache/apk \
+    sed -i "s/dl-cdn.alpinelinux.org/${ALPINE_MIRROR}/g" /etc/apk/repositories \
+    && apk update \
+    && apk add \
         nginx \
         curl \
         chromium \
